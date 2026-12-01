@@ -4,6 +4,7 @@ import { CATALOG_VERIFIED_AT, REAL_PRODUCT_CATALOG } from '../../data/realProduc
 import { getObjectDecisions, getProject, updateProject, withWorkflowData } from '../../lib/projects'
 import { api } from '../../lib/api'
 import { getObjectOutlines } from '../../lib/objectOutlines'
+import { inRoom } from '../../lib/objectAngles'
 import { fitsRoom } from '../../lib/productPlan'
 import { fetchLivePrices, formatCheckedTime } from '../../lib/livePrices'
 import { supabase } from '../../lib/supabase'
@@ -15,7 +16,7 @@ const CATEGORY_LABELS = {
   'dining-table': 'โต๊ะอาหาร', desk: 'โต๊ะทำงาน', cabinet: 'ตู้เก็บของ', shelf: 'ชั้นวาง',
   rug: 'พรม', lamp: 'โคมไฟ', plant: 'ต้นไม้ตกแต่ง', curtain: 'ผ้าม่าน', bed: 'เตียง',
   nightstand: 'ตู้ข้างเตียง', ottoman: 'สตูล/เบาะนั่ง', mirror: 'กระจก', 'wall-art': 'ของตกแต่งผนัง',
-  television: 'โทรทัศน์', bench: 'ม้านั่ง',
+  television: 'โทรทัศน์', bench: 'ม้านั่ง', vase: 'แจกัน',
 }
 
 const LEGACY_OBJECTS = {
@@ -351,54 +352,80 @@ function ProductsPage() {
   // Does the AI picture show the product that is selected? The picture was
   // generated from specific real products; picking another one here (or a
   // Replace the AI invented) means the picture and the shopping list differ.
-  const pictureDesign = project.generatedImages?.find((room) => room.sourceImageId === activeObject?.roomId) ?? project.generatedImages?.[0]
+  const designs = project.generatedImages ?? []
+  const primaryRoomId = designs[0]?.sourceImageId
+  // Every angle where the selected object can be seen; the product is put into all of them.
+  const pictureDesigns = activeObject ? designs.filter((room) => room.generatedImageUrl && inRoom(activeObject, room.sourceImageId, primaryRoomId)) : []
   const selectedProduct = products.find((product) => product.id === selections[activeObject?.id])
   const pictureProductId = activeObject?.shownProductId ?? activeObject?.realProduct?.productId ?? null
   const pictureMatches = Boolean(selectedProduct) && pictureProductId === selectedProduct.id
 
   // Same rule as the Decision page: other angles were made to match the primary picture.
-  const primaryPicture = project.generatedImages?.[0]
-  const otherAnglesStale = (project.generatedImages ?? []).slice(1).some((room) => (room.syncedWith ? room.syncedWith !== primaryPicture?.generatedImageUrl : Boolean(primaryPicture?.history?.length)))
+  const isStale = (room, list) => (room.syncedWith ? room.syncedWith !== list[0]?.generatedImageUrl : Boolean(list[0]?.history?.length))
+  const otherAnglesStale = designs.slice(1).some((room) => isStale(room, designs))
 
   async function applyProductToPicture() {
-    if (!selectedProduct || !pictureDesign?.generatedImageUrl || isApplying) return
+    if (!selectedProduct || !pictureDesigns.length || isApplying) return
     setIsApplying(true)
     setApplyError('')
+    const batchId = crypto.randomUUID()
+    let working = designs
+    let done = 0
     try {
-      const result = await api.post(`/projects/${project.id}/decisions/regenerate`, {
-        image_url: pictureDesign.generatedImageUrl,
-        object_name: activeObject.name,
-        category: activeObject.category,
-        outlines: getObjectOutlines(activeObject),
-        action: 'replace',
-        style: project.style,
-        product_name: selectedProduct.name,
-        product_image_url: selectedProduct.image_url,
-      })
-      const lastAction = [...(pictureDesign.history ?? [])].reverse().find((entry) => entry.objectId === activeObject.id)?.action
-      const nextDesign = {
-        ...pictureDesign,
-        generatedImageUrl: result.image_url,
-        history: [...(pictureDesign.history ?? []), {
-          imageUrl: pictureDesign.generatedImageUrl,
-          objectId: activeObject.id,
-          objectName: activeObject.name,
+      for (const room of pictureDesigns) {
+        const placed = inRoom(activeObject, room.sourceImageId, primaryRoomId)
+        const result = await api.post(`/projects/${project.id}/decisions/regenerate`, {
+          image_url: room.generatedImageUrl,
+          object_name: activeObject.name,
+          category: activeObject.category,
+          outlines: getObjectOutlines(placed),
           action: 'replace',
-          previousDecision: lastAction ?? 'keep',
-          appliedProductId: selectedProduct.id,
-          previousShownProductId: pictureProductId,
-        }].slice(-10),
-        future: [],
+          style: project.style,
+          product_name: selectedProduct.name,
+          product_image_url: selectedProduct.image_url,
+        })
+        working = working.map((item) => {
+          if (item.sourceImageId !== room.sourceImageId) return item
+          const lastAction = [...(item.history ?? [])].reverse().find((entry) => entry.objectId === activeObject.id)?.action
+          return {
+            ...item,
+            generatedImageUrl: result.image_url,
+            history: [...(item.history ?? []), {
+              imageUrl: item.generatedImageUrl,
+              objectId: activeObject.id,
+              objectName: activeObject.name,
+              action: 'replace',
+              previousDecision: lastAction ?? 'keep',
+              appliedProductId: selectedProduct.id,
+              previousShownProductId: pictureProductId,
+              batchId,
+            }].slice(-10),
+            future: [],
+          }
+        })
+        done += 1
       }
-      const nextDesigns = project.generatedImages.map((room) => (room.sourceImageId === pictureDesign.sourceImageId ? nextDesign : room))
-      const nextObjects = project.detectedObjects.map((item) => (item.id === activeObject.id ? { ...item, shownProductId: selectedProduct.id } : item))
-      const updated = await updateProject(project.id, {
-        decisions: withWorkflowData(project.decisions ?? {}, { generatedImages: nextDesigns, detectedObjects: nextObjects }),
-        generatedImageUrl: nextDesigns[0]?.generatedImageUrl,
-      })
-      setProject(updated)
     } catch (error) {
-      setApplyError(error.message || 'ใส่สินค้าลงในภาพไม่สำเร็จ กรุณาลองใหม่')
+      setApplyError(`${error.message || 'ใส่สินค้าลงในภาพไม่สำเร็จ'}${done ? ` · ใส่แล้ว ${done} จาก ${pictureDesigns.length} มุม` : ''}`)
+    }
+    try {
+      if (done) {
+        const complete = done === pictureDesigns.length
+        const touched = pictureDesigns.map((room) => room.sourceImageId)
+        const nextDesigns = complete
+          ? working.map((room, index) => (index > 0 && (touched.includes(room.sourceImageId) || !isStale(designs[index], designs)) ? { ...room, syncedWith: working[0].generatedImageUrl } : room))
+          : working
+        const nextObjects = complete
+          ? project.detectedObjects.map((item) => (item.id === activeObject.id ? { ...item, shownProductId: selectedProduct.id } : item))
+          : project.detectedObjects
+        const updated = await updateProject(project.id, {
+          decisions: withWorkflowData(project.decisions ?? {}, { generatedImages: nextDesigns, detectedObjects: nextObjects }),
+          generatedImageUrl: nextDesigns[0]?.generatedImageUrl,
+        })
+        setProject(updated)
+      }
+    } catch (error) {
+      setApplyError(error.message || 'บันทึกภาพไม่สำเร็จ กรุณาลองใหม่')
     } finally {
       setIsApplying(false)
     }
@@ -411,7 +438,7 @@ function ProductsPage() {
   }
   const livePriceFailures = Object.values(livePrices).filter((value) => value.error).length
 
-  const roomPreview = project.generatedImages?.find((room) => room.sourceImageId === activeObject?.roomId)?.generatedImageUrl
+  const roomPreview = pictureDesigns[0]?.generatedImageUrl
   const activeVisualTags = activeObject?.visual_tags ?? activeObject?.visualTags ?? []
 
   return (
@@ -422,7 +449,7 @@ function ProductsPage() {
         {saveError ? <p className="products-error" role="alert">{saveError}</p> : null}
         {rebalanceNotes.length ? <p className="products-rebalance" role="status">ราคาสดสูงกว่าแคตตาล็อก ระบบจึงเปลี่ยนสินค้าที่เลือกอัตโนมัติให้อยู่ในงบ: {rebalanceNotes.join(' · ')}</p> : null}
         <nav className="products-category-tabs" aria-label="วัตถุที่ต้องจับคู่">{visibleObjects.map((item, index) => <button className={activeObject?.id === item.id ? 'is-active' : ''} type="button" onClick={() => setActiveObjectId(item.id)} key={item.id}><span>{String(index + 1).padStart(2, '0')}</span>{item.name || CATEGORY_LABELS[normalizeCategory(item)]}<small>{selections[item.id] ? (livePrices[selections[item.id]]?.in_stock === false ? 'สินค้าหมด' : 'เลือกแล้ว') : skipped.includes(item.id) ? 'ข้ามแล้ว' : 'ยังไม่เลือก'}</small></button>)}</nav>
-        {activeObject ? <section className="products-layout"><aside className="products-preview"><img src={roomPreview || project.generatedImageUrl || productBoard} alt={`ภาพ AI ที่ใช้จับคู่ ${activeObject.name}`} /><div><span>AI GENERATED REFERENCE</span><strong>{activeObject.name}</strong><p>{activeDecision === 'replace' ? `Replace · ${activeBrief?.note || 'ใช้สไตล์และประเภทวัตถุเป็นหลัก'}` : 'Keep · ค้นหาสินค้าจริงที่ใกล้แบบ AI'}{activeVisualTags.length ? ` · AI มองเห็น: ${activeVisualTags.join(', ')}` : ''}</p>{selectedProduct ? <div className={`products-picture-sync ${pictureMatches ? 'is-match' : ''}`}>{pictureMatches ? <p>✓ ภาพ AI แสดงสินค้าชิ้นนี้จริง</p> : <><p>ภาพ AI ยังไม่ได้ใช้สินค้าที่เลือก</p><button type="button" disabled={isApplying || !pictureDesign?.generatedImageUrl} onClick={applyProductToPicture}>{isApplying ? 'กำลังใส่สินค้าลงในภาพ…' : 'ใช้สินค้านี้ในภาพ (ใช้เครดิต AI 1 ครั้ง)'}</button></>}{applyError ? <small role="alert">{applyError}</small> : null}{otherAnglesStale ? <small>มุมอื่นยังไม่ตรงกับมุมหลัก <Link to={`/project/${project.id}/decisions`}>ไปอัปเดตที่หน้าตัดสินใจ</Link></small> : null}</div> : null}</div></aside><section className="products-alternatives"><div className="products-section-title"><div><span>{CATEGORY_LABELS[activeCategory] ?? activeObject.category}</span><h2>สินค้าจริงที่แนะนำ</h2></div><small>รายการนี้ใช้ได้ไม่เกิน ฿{new Intl.NumberFormat('th-TH').format(itemLimit)}</small><button className="products-skip" type="button" onClick={skipActiveObject} disabled={skipped.includes(activeObject.id) && !selections[activeObject.id]}>{skipped.includes(activeObject.id) && !selections[activeObject.id] ? 'ข้ามแล้ว ✓ เลือกสินค้าเพื่อยกเลิกการข้าม' : 'ข้ามชิ้นนี้ ไม่ซื้อสินค้า'}</button></div><div className="products-grid">{alternatives.length ? alternatives.map((product) => <ProductCard product={product} selected={selections[activeObject.id] === product.id} disabled={selections[activeObject.id] !== product.id && priceOf(product) > itemLimit} onSelect={() => selectProduct(product)} styleMatch={isStyleMatch(product, project.style)} styleLabel={formatStyleLabel(project.style)} livePrice={livePrices[product.id]} pricePending={pricesPending && !livePrices[product.id]} oversizeNote={!fitsRoom(product, project.dimensions) ? `อาจใหญ่เกินไปสำหรับห้องขนาด ${project.dimensions.width}×${project.dimensions.length} ม.` : ''} key={product.id} />) : <p className="products-empty">ยังไม่มีสินค้าจริงในหมวดนี้ที่ตรวจสอบแหล่งอ้างอิงแล้ว ระบบจะไม่แนะนำสินค้าคนละประเภทแทน</p>}</div></section></section> : <p className="products-empty">ไม่มีวัตถุที่ต้องจับคู่สินค้า</p>}
+        {activeObject ? <section className="products-layout"><aside className="products-preview"><img src={roomPreview || project.generatedImageUrl || productBoard} alt={`ภาพ AI ที่ใช้จับคู่ ${activeObject.name}`} /><div><span>AI GENERATED REFERENCE</span><strong>{activeObject.name}</strong><p>{activeDecision === 'replace' ? `Replace · ${activeBrief?.note || 'ใช้สไตล์และประเภทวัตถุเป็นหลัก'}` : 'Keep · ค้นหาสินค้าจริงที่ใกล้แบบ AI'}{activeVisualTags.length ? ` · AI มองเห็น: ${activeVisualTags.join(', ')}` : ''}</p>{selectedProduct ? <div className={`products-picture-sync ${pictureMatches ? 'is-match' : ''}`}>{pictureMatches ? <p>✓ ภาพ AI แสดงสินค้าชิ้นนี้จริง</p> : <><p>ภาพ AI ยังไม่ได้ใช้สินค้าที่เลือก</p><button type="button" disabled={isApplying || !pictureDesigns.length} onClick={applyProductToPicture}>{isApplying ? 'กำลังใส่สินค้าลงในภาพ…' : `ใช้สินค้านี้ในภาพ${pictureDesigns.length > 1 ? ` ทั้ง ${pictureDesigns.length} มุม` : ''} (ใช้เครดิต AI ${Math.max(1, pictureDesigns.length)} ครั้ง)`}</button></>}{applyError ? <small role="alert">{applyError}</small> : null}{otherAnglesStale ? <small>มุมอื่นยังไม่ตรงกับมุมหลัก <Link to={`/project/${project.id}/decisions`}>ไปอัปเดตที่หน้าตัดสินใจ</Link></small> : null}</div> : null}</div></aside><section className="products-alternatives"><div className="products-section-title"><div><span>{CATEGORY_LABELS[activeCategory] ?? activeObject.category}</span><h2>สินค้าจริงที่แนะนำ</h2></div><small>รายการนี้ใช้ได้ไม่เกิน ฿{new Intl.NumberFormat('th-TH').format(itemLimit)}</small><button className="products-skip" type="button" onClick={skipActiveObject} disabled={skipped.includes(activeObject.id) && !selections[activeObject.id]}>{skipped.includes(activeObject.id) && !selections[activeObject.id] ? 'ข้ามแล้ว ✓ เลือกสินค้าเพื่อยกเลิกการข้าม' : 'ข้ามชิ้นนี้ ไม่ซื้อสินค้า'}</button></div><div className="products-grid">{alternatives.length ? alternatives.map((product) => <ProductCard product={product} selected={selections[activeObject.id] === product.id} disabled={selections[activeObject.id] !== product.id && priceOf(product) > itemLimit} onSelect={() => selectProduct(product)} styleMatch={isStyleMatch(product, project.style)} styleLabel={formatStyleLabel(project.style)} livePrice={livePrices[product.id]} pricePending={pricesPending && !livePrices[product.id]} oversizeNote={!fitsRoom(product, project.dimensions) ? `อาจใหญ่เกินไปสำหรับห้องขนาด ${project.dimensions.width}×${project.dimensions.length} ม.` : ''} key={product.id} />) : <p className="products-empty">ยังไม่มีสินค้าจริงในหมวดนี้ที่ตรวจสอบแหล่งอ้างอิงแล้ว ระบบจะไม่แนะนำสินค้าคนละประเภทแทน</p>}</div></section></section> : <p className="products-empty">ไม่มีวัตถุที่ต้องจับคู่สินค้า</p>}
         {livePriceFailures ? <p className="products-price-retry" role="alert">ตรวจราคาสดไม่สำเร็จ {livePriceFailures} รายการ ใช้ราคาอ้างอิงจากแคตตาล็อกอยู่ <button type="button" onClick={retryPrices}>ลองตรวจราคาใหม่</button></p> : null}
         <p className="products-catalog-note">{pricesPending ? 'กำลังตรวจราคาปัจจุบันจากหน้าร้านค้า… · ' : ''}รายการที่ขึ้น “ราคาสดจากร้านค้า” ดึงจากหน้าสินค้าของร้านขณะเปิดหน้านี้ ส่วนรายการอื่นใช้ราคาอ้างอิงจากแคตตาล็อก (ตรวจล่าสุด {CATALOG_VERIFIED_AT}) · กรุณาตรวจสอบราคาและสต็อกจากหน้าร้านอีกครั้งก่อนสั่งซื้อ</p>
         <footer className="products-footer"><div><span>สรุปชุดสินค้า</span><strong>{resolvedCount}/{visibleObjects.length} ชิ้น{skippedCount ? ` (ข้าม ${skippedCount})` : ''} · ฿{new Intl.NumberFormat('th-TH').format(total)}</strong><small>{total > project.budget ? 'ยอดรวมเกินงบ ระบบไม่อนุญาตให้บันทึก' : soldOutSelected.length ? `ร้านค้าแจ้งว่าสินค้าที่เลือกหมด ${soldOutSelected.length} ชิ้น (${soldOutSelected.map((item) => item.name).join(', ')}) กรุณาเปลี่ยนสินค้า` : !allItemsSelected ? 'เลือกสินค้าหรือกด “ข้าม” ให้ครบทุกชิ้น โดยต้องอยู่ในงบ' : `ผ่านเงื่อนไข · เหลือ ฿${new Intl.NumberFormat('th-TH').format(project.budget - total)}`}</small></div><button type="button" disabled={!allItemsSelected || total > project.budget || isSaving} onClick={saveProject}>{isSaving ? 'กำลังบันทึก...' : 'บันทึกโปรเจกต์ฉบับสมบูรณ์ →'}</button></footer>

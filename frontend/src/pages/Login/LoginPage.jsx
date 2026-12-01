@@ -1,10 +1,11 @@
 import { useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 import AuthShell from '../../components/AuthShell/AuthShell'
 import { login } from '../../lib/auth'
 
 function LoginPage() {
   const navigate = useNavigate()
+  const location = useLocation()
   const [error, setError] = useState('')
   const [isSubmitting, setIsSubmitting] = useState(false)
 
@@ -15,7 +16,8 @@ function LoginPage() {
     setIsSubmitting(true)
     try {
       await login(data.get('email'), data.get('password'))
-      navigate('/home')
+      // Back to the page that asked for sign-in, if any.
+      navigate(location.state?.from || '/home', { replace: true })
     } catch (err) {
       setError(err.message === 'Invalid email or password' ? 'อีเมลหรือรหัสผ่านไม่ถูกต้อง' : 'เข้าสู่ระบบไม่สำเร็จ กรุณาลองใหม่')
     } finally {
@@ -65,11 +67,6 @@ function LoginPage() {
             required
           />
         </div>
-
-        <label className="auth-checkbox">
-          <input type="checkbox" name="remember" />
-          จดจำการเข้าสู่ระบบของฉัน
-        </label>
 
         {error ? <p className="auth-field-error" role="alert">{error}</p> : null}
 

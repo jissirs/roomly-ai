@@ -13,6 +13,11 @@ import ProductsPage from './pages/Products/ProductsPage'
 import ResultPage from './pages/Result/ResultPage'
 import ProjectSummaryPage from './pages/ProjectSummary/ProjectSummaryPage'
 import SettingsPage from './pages/Settings/SettingsPage'
+import LegalPage from './pages/Legal/LegalPage'
+import { RequireAuth, RequireStage } from './components/RouteGuards/RouteGuards'
+
+const signedIn = (page) => <RequireAuth>{page}</RequireAuth>
+const atStage = (min, page) => <RequireAuth><RequireStage min={min}>{page}</RequireStage></RequireAuth>
 
 function App() {
   return (
@@ -23,16 +28,18 @@ function App() {
         <Route path="/register" element={<RegisterPage />} />
         <Route path="/forgot-password" element={<ForgotPasswordPage />} />
         <Route path="/reset-password" element={<ResetPasswordPage />} />
-        <Route path="/home" element={<LibraryPage />} />
-        <Route path="/settings" element={<SettingsPage />} />
-        <Route path="/create-project" element={<CreateProjectPage />} />
-        <Route path="/create-project/:id" element={<CreateProjectPage />} />
-        <Route path="/project/:id" element={<ProjectDetailPage />} />
-        <Route path="/project/:id/generate" element={<GeneratePage />} />
-        <Route path="/project/:id/result" element={<ResultPage />} />
-        <Route path="/project/:id/decisions" element={<DecisionPage />} />
-        <Route path="/project/:id/products" element={<ProductsPage />} />
-        <Route path="/project/:id/summary" element={<ProjectSummaryPage />} />
+        <Route path="/terms" element={<LegalPage kind="terms" />} />
+        <Route path="/privacy" element={<LegalPage kind="privacy" />} />
+        <Route path="/home" element={signedIn(<LibraryPage />)} />
+        <Route path="/settings" element={signedIn(<SettingsPage />)} />
+        <Route path="/create-project" element={signedIn(<CreateProjectPage />)} />
+        <Route path="/create-project/:id" element={signedIn(<CreateProjectPage />)} />
+        <Route path="/project/:id" element={signedIn(<ProjectDetailPage />)} />
+        <Route path="/project/:id/generate" element={signedIn(<GeneratePage />)} />
+        <Route path="/project/:id/result" element={atStage('result', <ResultPage />)} />
+        <Route path="/project/:id/decisions" element={atStage('result', <DecisionPage />)} />
+        <Route path="/project/:id/summary" element={atStage('summary', <ProjectSummaryPage />)} />
+        <Route path="/project/:id/products" element={atStage('summary', <ProductsPage />)} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     </BrowserRouter>

@@ -72,3 +72,18 @@ export async function setNewPassword(password) {
   await supabase.auth.signOut()
   localStorage.removeItem(USER_CACHE_KEY)
 }
+
+/** Changes the display name shown in the app (stored on the Supabase user). */
+export async function updateProfile({ firstName, lastName }) {
+  const { data, error } = await supabase.auth.updateUser({ data: { first_name: firstName, last_name: lastName } })
+  if (error) throw error
+  return cacheUser(data.user)
+}
+
+/** Deletes the account, its projects and every stored picture, then signs out. */
+export async function deleteAccount() {
+  const { api } = await import('./api')
+  await api.post('/account/delete', {})
+  await supabase.auth.signOut().catch(() => {})
+  localStorage.removeItem(USER_CACHE_KEY)
+}

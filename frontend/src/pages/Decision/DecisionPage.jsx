@@ -7,6 +7,8 @@ import { fitFrameStyle, naturalRatio } from '../../lib/imageLayout'
 import { appendRoomSize } from '../../lib/productPlan'
 import { fetchLivePrices } from '../../lib/livePrices'
 import { REAL_PRODUCT_CATALOG } from '../../data/realProductCatalog'
+import { fromDetection, inRoom, roomsOf } from '../../lib/objectAngles'
+import AngleTabs from '../../components/AngleTabs/AngleTabs'
 import decisionRoom from '../../assets/steps/ai-decisions.png'
 import './DecisionPage.css'
 import './DecisionOverlay.css'
@@ -123,6 +125,30 @@ function getObjectBox(item) {
   return { xMin: Math.min(...xs), xMax: Math.max(...xs), yMin: Math.min(...ys), yMax: Math.max(...ys) }
 }
 
+// Everything the AI scoring depends on; a cached score is reused only while this is unchanged.
+function scoreKeyFor(project, items) {
+  return JSON.stringify([
+    project.roomType, project.style, project.budget, project.dimensions ?? null, project.requirements ?? [], project.aiInstructions ?? '',
+    items.map((item) => [item.id, item.name, item.category, item.price]),
+  ])
+}
+
+function suggestPayload(project, items) {
+  return {
+    room_type: project.roomType,
+    style: project.style,
+    budget: project.budget,
+    dimensions: project.dimensions || null,
+    requirements: project.requirements?.length ? project.requirements : null,
+    ai_instructions: project.aiInstructions || null,
+    detected_objects: items.map((item) => ({ id: item.id, name: item.name, category: item.category, price: item.price })),
+  }
+}
+
+// Scores are fetched automatically only while the project is still being
+// decided; reopening a finished project must not spend AI credit by itself.
+const AUTO_SCORE_STAGES = new Set(['room-input', 'ai-generate', 'result', 'object-decision'])
+
 function getSuggestedDecisions(items) {
   return Object.fromEntries(items.map((item) => [
     item.id,
@@ -168,6 +194,8 @@ function DecisionPage() {
   const [imageRatio, setImageRatio] = useState(null)
   const [regenerateError, setRegenerateError] = useState('')
   const [isScoring, setIsScoring] = useState(false)
+  const [canRequestScores, setCanRequestScores] = useState(false)
+  const [regenerateProgress, setRegenerateProgress] = useState(null)
   const [isSyncing, setIsSyncing] = useState(false)
   const [livePrices, setLivePrices] = useState({})
   const [syncProgress, setSyncProgress] = useState(null)
@@ -310,36 +338,32 @@ function DecisionPage() {
       if (cancelled) return
       const designs = getRoomDesigns(loaded, images).filter((room) => room.generatedImageUrl)
       setRoomDesigns(designs)
-      // Decisions and product matching use the primary (first) angle only, so a
-      // piece of furniture seen from several angles is never counted twice.
-      const primaryRoomId = designs[0]?.sourceImageId
-      if (primaryRoomId) activeObjects = activeObjects.filter((item) => !item.roomId || item.roomId === primaryRoomId)
-      setActiveRoomId(designs[0]?.sourceImageId ?? '')
+      const roomIds = designs.map((room) => room.sourceImageId)
+      // Older projects detected each angle separately; only their primary-angle
+      // objects are kept so nothing is counted twice. New detections cover every
+      // angle at once and list each piece of furniture a single time.
+      const primaryRoomId = roomIds[0]
+      if (primaryRoomId) activeObjects = activeObjects.filter((item) => item.appearances || !item.roomId || item.roomId === primaryRoomId)
+      setActiveRoomId(primaryRoomId ?? '')
 
       if (!activeObjects.length && designs.length) {
-        const detectedByRoom = []
-        for (const [roomIndex, room] of designs.slice(0, 1).entries()) {
-          try {
-            const detectResult = await api.post(`/projects/${id}/decisions/detect`, {
-              image_url: room.generatedImageUrl,
-              original_image_url: room.sourceImageUrl,
-            })
-            detectResult.objects?.forEach((item, itemIndex) => detectedByRoom.push({
-              ...attachRealPrice(item),
-              id: `${room.sourceImageId}:${item.id}:${itemIndex}`,
-              sourceObjectId: item.id,
-              roomId: room.sourceImageId,
-              roomNumber: roomIndex + 1,
-            }))
-          } catch (err) {
-            detectionErrors.push(`มุมหลัก: ${err.message || 'ตรวจจับไม่สำเร็จ'}`)
+        try {
+          const detectResult = await api.post(`/projects/${id}/decisions/detect`, designs.length > 1
+            ? { images: designs.map((room) => ({ image_url: room.generatedImageUrl, original_image_url: room.sourceImageUrl })) }
+            : { image_url: designs[0].generatedImageUrl, original_image_url: designs[0].sourceImageUrl })
+          const detected = (detectResult.objects ?? []).map((item, itemIndex) => ({
+            ...attachRealPrice(fromDetection(item, roomIds)),
+            id: `${primaryRoomId}:${item.id}:${itemIndex}`,
+            sourceObjectId: item.id,
+          }))
+          if (detected.length) {
+            activeObjects = detected
+            freshDetection = true
           }
-          if (cancelled) return
+        } catch (err) {
+          detectionErrors.push(err.message || 'ตรวจจับไม่สำเร็จ')
         }
-        if (detectedByRoom.length) {
-          activeObjects = detectedByRoom
-          freshDetection = true
-        }
+        if (cancelled) return
         if (detectionErrors.length) setDetectError(detectionErrors.join(' · '))
       }
 
@@ -357,10 +381,7 @@ function DecisionPage() {
       // Detection and AI scores are cached on the project so reopening this page
       // does not pay for them again. The cache is only reused when nothing that
       // feeds the scoring has changed.
-      const scoreKey = JSON.stringify([
-        loaded.roomType, loaded.style, loaded.budget, loaded.dimensions ?? null, loaded.requirements ?? [], loaded.aiInstructions ?? '',
-        activeObjects.map((item) => [item.id, item.name, item.category, item.price]),
-      ])
+      const scoreKey = scoreKeyFor(loaded, activeObjects)
       const applySuggestions = (list) => {
         setAiSuggestions(Object.fromEntries(list.map((item) => [item.id, item])))
         if (!hasSavedDecisions) setDecisions(getSuggestedDecisions(list))
@@ -385,17 +406,15 @@ function DecisionPage() {
         return
       }
 
+      if (!freshDetection && !AUTO_SCORE_STAGES.has(loaded.stage)) {
+        setIsScoring(false)
+        setCanRequestScores(true)
+        return
+      }
+
       let freshScores = null
       try {
-        const suggestResult = await api.post(`/projects/${id}/decisions/suggest`, {
-          room_type: loaded.roomType,
-          style: loaded.style,
-          budget: loaded.budget,
-          dimensions: loaded.dimensions || null,
-          requirements: loaded.requirements?.length ? loaded.requirements : null,
-          ai_instructions: loaded.aiInstructions || null,
-          detected_objects: activeObjects.map((item) => ({ id: item.id, name: item.name, category: item.category, price: item.price })),
-        })
+        const suggestResult = await api.post(`/projects/${id}/decisions/suggest`, suggestPayload(loaded, activeObjects))
         if (!cancelled) {
           applySuggestions(suggestResult.objects)
           freshScores = { key: scoreKey, objects: suggestResult.objects }
@@ -470,8 +489,38 @@ function DecisionPage() {
   }
 
   const activeRoom = roomDesigns.find((room) => room.sourceImageId === activeRoomId) ?? roomDesigns[0]
-  const visibleObjects = objects.filter((item) => !item.roomId || item.roomId === (activeRoom?.sourceImageId ?? activeRoomId))
+  const roomIds = roomDesigns.map((room) => room.sourceImageId)
+  const primaryRoomId = roomIds[0]
+  // Objects placed where they sit in the angle on screen.
+  const visibleObjects = objects.map((item) => inRoom(item, activeRoom?.sourceImageId, primaryRoomId)).filter(Boolean)
   const drawnObjects = visibleObjects.filter((item) => !item.removedFromImage)
+  const anglesOf = (item) => roomsOf(item, roomIds, primaryRoomId)
+
+  function selectObject(item) {
+    setActiveId(item.id)
+    const angles = anglesOf(item)
+    if (angles.length && !angles.includes(activeRoom?.sourceImageId)) setActiveRoomId(angles[0])
+  }
+
+  async function requestScores() {
+    if (!project || isScoring || !objects.length) return
+    setIsScoring(true)
+    setAiError('')
+    try {
+      const result = await api.post(`/projects/${project.id}/decisions/suggest`, suggestPayload(project, objects))
+      setAiSuggestions(Object.fromEntries(result.objects.map((item) => [item.id, item])))
+      setCanRequestScores(false)
+      const current = await getProject(project.id)
+      const updated = await updateProject(project.id, {
+        decisions: withWorkflowData(current?.decisions ?? {}, { aiScores: { key: scoreKeyFor(project, objects), objects: result.objects } }),
+      })
+      setProject(updated)
+    } catch {
+      setAiError('AI วิเคราะห์คะแนนไม่สำเร็จ')
+    } finally {
+      setIsScoring(false)
+    }
+  }
   const countedObjects = objects.filter((item) => decisions[item.id] !== 'remove')
   const estimatedCount = countedObjects.filter((item) => !item.realProduct).length
   // Marked Remove for the budget, but still visible in the AI picture.
@@ -513,32 +562,60 @@ function DecisionPage() {
     setProject(updated)
   }
 
+  // Other angles are made to match the primary angle's picture.
+  const isStale = (room, designs = roomDesigns) => {
+    const primary = designs[0]
+    return room.syncedWith ? room.syncedWith !== primary?.generatedImageUrl : Boolean(primary?.history?.length)
+  }
+
+  // After one change was applied to several angles together, every angle that
+  // took part (or already matched the primary picture) matches it again.
+  function markInStep(before, after, touchedIds) {
+    const primaryUrl = after[0]?.generatedImageUrl
+    return after.map((room, index) => {
+      if (index === 0) return room
+      const previous = before.find((item) => item.sourceImageId === room.sourceImageId)
+      return touchedIds.includes(room.sourceImageId) || (previous && !isStale(previous, before)) ? { ...room, syncedWith: primaryUrl } : room
+    })
+  }
+
   // Swap back to an earlier (undo) or undone (redo) image: no AI call, the
-  // files are still in Storage.
+  // files are still in Storage. A change made to several angles at once is
+  // undone in all of them together.
   async function stepImageHistory(direction) {
     if (!activeRoom) return
-    const source = direction === 'undo' ? activeRoom.history ?? [] : activeRoom.future ?? []
-    const entry = source[source.length - 1]
+    const key = direction === 'undo' ? 'history' : 'future'
+    const entry = activeRoom[key]?.[activeRoom[key].length - 1]
     if (!entry) return
     setIsRegenerating(true)
     setRegenerateError('')
     try {
-      const rest = source.slice(0, -1)
-      const counterpart = {
-        imageUrl: activeRoom.generatedImageUrl,
-        objectId: entry.objectId,
-        objectName: entry.objectName,
-        action: entry.action,
-        previousDecision: entry.previousDecision,
-        appliedProductId: entry.appliedProductId,
-        previousShownProductId: entry.previousShownProductId,
-      }
-      const nextDesigns = roomDesigns.map((room) => room.sourceImageId !== activeRoom.sourceImageId ? room : {
-        ...room,
-        generatedImageUrl: entry.imageUrl,
-        history: direction === 'undo' ? rest : [...(room.history ?? []), counterpart].slice(-10),
-        future: direction === 'undo' ? [...(room.future ?? []), counterpart].slice(-10) : rest,
+      const rooms = entry.batchId
+        ? roomDesigns.filter((room) => room[key]?.[room[key].length - 1]?.batchId === entry.batchId).map((room) => room.sourceImageId)
+        : [activeRoom.sourceImageId]
+      let nextDesigns = roomDesigns.map((room) => {
+        if (!rooms.includes(room.sourceImageId)) return room
+        const source = room[key]
+        const step = source[source.length - 1]
+        const rest = source.slice(0, -1)
+        const counterpart = {
+          imageUrl: room.generatedImageUrl,
+          objectId: step.objectId,
+          objectName: step.objectName,
+          action: step.action,
+          previousDecision: step.previousDecision,
+          appliedProductId: step.appliedProductId,
+          previousShownProductId: step.previousShownProductId,
+          batchId: step.batchId,
+        }
+        return {
+          ...room,
+          generatedImageUrl: step.imageUrl,
+          history: direction === 'undo' ? rest : [...(room.history ?? []), counterpart].slice(-10),
+          future: direction === 'undo' ? [...(room.future ?? []), counterpart].slice(-10) : rest,
+        }
       })
+      if (entry.batchId) nextDesigns = markInStep(roomDesigns, nextDesigns, rooms)
       const nextDecisions = { ...decisions }
       if (direction === 'undo') nextDecisions[entry.objectId] = entry.previousDecision ?? 'keep'
       else nextDecisions[entry.objectId] = entry.action
@@ -559,45 +636,66 @@ function DecisionPage() {
     }
   }
 
+  // Remove / Replace is applied in every angle where the object can be seen,
+  // so all pictures keep showing the same room.
   async function regenerateSelection() {
-    if (!activeRoom?.generatedImageUrl || !activeObject || !['replace', 'remove'].includes(activeDecision)) return
+    if (!activeObjectBase || !['replace', 'remove'].includes(activeDecision)) return
+    const targets = roomDesigns.filter((room) => room.generatedImageUrl && inRoom(activeObjectBase, room.sourceImageId, primaryRoomId))
+    if (!targets.length) return
     setIsRegenerating(true)
     setRegenerateError('')
+    setRegenerateProgress({ done: 0, total: targets.length })
+    const batchId = crypto.randomUUID()
+    let working = roomDesigns
+    let done = 0
     try {
-      const result = await api.post(`/projects/${project.id}/decisions/regenerate`, {
-        image_url: activeRoom.generatedImageUrl,
-        object_name: activeObject.name,
-        category: activeObject.category,
-        outlines: getObjectOutlines(activeObject),
-        action: activeDecision,
-        instruction: activeDecision === 'replace' ? activeReplacementBrief.note : null,
-        style: project.style,
-        budget: activeDecision === 'replace' ? Number(activeReplacementBrief.budget) || activeObject.price : null,
-      })
-      const nextDesigns = roomDesigns.map((room) => room.sourceImageId === activeRoom.sourceImageId
-        ? {
-          ...room,
+      for (const room of targets) {
+        const placed = inRoom(activeObjectBase, room.sourceImageId, primaryRoomId)
+        const result = await api.post(`/projects/${project.id}/decisions/regenerate`, {
+          image_url: room.generatedImageUrl,
+          object_name: activeObject.name,
+          category: activeObject.category,
+          outlines: getObjectOutlines(placed),
+          action: activeDecision,
+          instruction: activeDecision === 'replace' ? activeReplacementBrief.note : null,
+          style: project.style,
+          budget: activeDecision === 'replace' ? Number(activeReplacementBrief.budget) || activeObject.price : null,
+        })
+        working = working.map((item) => item.sourceImageId !== room.sourceImageId ? item : {
+          ...item,
           generatedImageUrl: result.image_url,
-          history: [...(room.history ?? []), {
-            imageUrl: room.generatedImageUrl,
+          history: [...(item.history ?? []), {
+            imageUrl: item.generatedImageUrl,
             objectId: activeObject.id,
             objectName: activeObject.name,
             action: activeDecision,
-            previousDecision: lastAppliedAction(room, activeObject.id) ?? 'keep',
+            previousDecision: lastAppliedAction(item, activeObject.id) ?? 'keep',
+            batchId,
           }].slice(-10),
           future: [],
-        }
-        : room)
-      const nextSelections = { ...(project.productSelections ?? {}) }
-      delete nextSelections[activeObject.id]
-      const nextObjects = activeDecision === 'remove'
-        ? objects.map((item) => item.id === activeObject.id ? { ...item, removedFromImage: true } : item)
-        : objects
-      await saveDesigns(nextDesigns, decisions, { productSelections: nextSelections }, nextObjects)
+        })
+        done += 1
+        setRegenerateProgress({ done, total: targets.length })
+      }
     } catch (error) {
-      setRegenerateError(error.message || 'สร้างเฉพาะวัตถุนี้ไม่สำเร็จ กรุณาลองใหม่')
+      setRegenerateError(`${error.message || 'แก้ภาพไม่สำเร็จ'}${done ? ` · แก้สำเร็จแล้ว ${done} จาก ${targets.length} มุม กด “เลิกทำ” เพื่อย้อนได้` : ''}`)
+    }
+    try {
+      if (done) {
+        const complete = done === targets.length
+        const nextDesigns = complete ? markInStep(roomDesigns, working, targets.map((room) => room.sourceImageId)) : working
+        const nextSelections = { ...(project.productSelections ?? {}) }
+        delete nextSelections[activeObject.id]
+        const nextObjects = activeDecision === 'remove' && complete
+          ? objects.map((item) => item.id === activeObject.id ? { ...item, removedFromImage: true } : item)
+          : objects
+        await saveDesigns(nextDesigns, decisions, { productSelections: nextSelections }, nextObjects)
+      }
+    } catch (error) {
+      setRegenerateError(error.message || 'บันทึกภาพไม่สำเร็จ กรุณาลองใหม่')
     } finally {
       setIsRegenerating(false)
+      setRegenerateProgress(null)
     }
   }
 
@@ -605,8 +703,7 @@ function DecisionPage() {
   // primary picture changes (Replace / Remove / undo) they no longer match.
   const primaryDesign = roomDesigns[0]
   const otherDesigns = roomDesigns.slice(1)
-  const primaryEdited = Boolean(primaryDesign?.history?.length)
-  const staleAngles = otherDesigns.filter((room) => (room.syncedWith ? room.syncedWith !== primaryDesign.generatedImageUrl : primaryEdited))
+  const staleAngles = otherDesigns.filter((room) => isStale(room))
 
   async function syncOtherAngles() {
     if (isSyncing || !staleAngles.length || !primaryDesign?.generatedImageUrl) return
@@ -639,6 +736,8 @@ function DecisionPage() {
   const activeReplacementBrief = replacementBriefs[activeObject.id] ?? { budget: activeObject.price, note: '' }
   const replacedInImage = activeDecision === 'replace' && lastAppliedAction(activeRoom, activeObject.id) === 'replace'
   const shownProduct = activeObject.shownProductId ? REAL_PRODUCT_CATALOG.find((product) => product.id === activeObject.shownProductId) : null
+  const editAngles = activeObjectBase ? roomDesigns.filter((room) => room.generatedImageUrl && inRoom(activeObjectBase, room.sourceImageId, primaryRoomId)).length : 0
+  const editCost = editAngles > 1 ? ` · ${editAngles} มุม (ใช้เครดิต AI ${editAngles} ครั้ง)` : ''
   const undoEntry = activeRoom?.history?.[activeRoom.history.length - 1]
   const redoEntry = activeRoom?.future?.[activeRoom.future.length - 1]
   const activeContribution = activeDecision === 'remove'
@@ -680,7 +779,7 @@ function DecisionPage() {
         {roomDesigns.length > 1 ? (
           <div className="decision-angle-note" role="status">
             <p>
-              ตัดสินใจและเลือกสินค้าจากมุมหลัก (มุมที่ 1)
+              รวมเฟอร์นิเจอร์จากทั้ง {roomDesigns.length} มุม ชิ้นที่เห็นหลายมุมนับงบครั้งเดียว · ลบหรือเปลี่ยนชิ้นไหน AI จะแก้ทุกมุมที่เห็นชิ้นนั้น
               {staleAngles.length
                 ? ` · มุมอื่น ${staleAngles.length} จาก ${otherDesigns.length} มุมยังไม่ตรงกับมุมหลักที่แก้แล้ว`
                 : ` · มุมอื่นอีก ${otherDesigns.length} มุมตรงกับมุมหลักแล้ว`}
@@ -694,10 +793,32 @@ function DecisionPage() {
           </div>
         ) : null}
 
+        <AngleTabs
+          tabs={roomDesigns.map((room) => ({ key: room.sourceImageId, status: `${objects.filter((item) => inRoom(item, room.sourceImageId, primaryRoomId)).length} ชิ้น` }))}
+          activeIndex={Math.max(0, roomIds.indexOf(activeRoom?.sourceImageId))}
+          onChange={(index) => setActiveRoomId(roomIds[index])}
+        />
+
+        {objects.length ? (
+          <nav className="decision-object-list" aria-label="รายการเฟอร์นิเจอร์ทั้งหมด">
+            {objects.map((item) => {
+              const decision = decisions[item.id] || 'keep'
+              const angles = anglesOf(item).map((roomId) => roomIds.indexOf(roomId) + 1)
+              return (
+                <button type="button" className={`is-${decision} ${activeId === item.id ? 'is-active' : ''}`.trim()} onClick={() => selectObject(item)} key={item.id}>
+                  <DecisionIcon decision={decision} size={12} />
+                  <span>{item.name}</span>
+                  {roomDesigns.length > 1 ? <small>{angles.length ? `มุม ${angles.join(', ')}` : 'ไม่อยู่ในภาพ'}</small> : null}
+                </button>
+              )
+            })}
+          </nav>
+        ) : null}
+
         <section className="decision-workspace">
           <div className="decision-visual" style={fitFrameStyle(imageRatio, 82)}>
             <img src={activeRoom?.generatedImageUrl || decisionRoom} onLoad={(event) => setImageRatio(naturalRatio(event))} alt="ภาพห้องพร้อมจุดเลือกเฟอร์นิเจอร์" />
-            {isRegenerating ? <div className="decision-regenerating" role="status"><span /><strong>AI กำลังแก้เฉพาะวัตถุที่เลือก</strong><small>ส่วนอื่นของห้องจะคงเดิม</small></div> : null}
+            {isRegenerating ? <div className="decision-regenerating" role="status"><span /><strong>AI กำลังแก้เฉพาะวัตถุที่เลือก{regenerateProgress?.total > 1 ? ` · มุม ${Math.min(regenerateProgress.done + 1, regenerateProgress.total)}/${regenerateProgress.total}` : ''}</strong><small>ส่วนอื่นของห้องจะคงเดิม</small></div> : null}
             <svg className="decision-outline-layer" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
               {drawnObjects.map((item) => {
                 const decision = decisions[item.id] || 'keep'
@@ -707,7 +828,7 @@ function DecisionPage() {
                       <polygon
                         className={`decision-outline-shape is-${decision} ${activeId === item.id ? 'is-active' : ''}`}
                         points={points.map(([x, y]) => `${x},${y}`).join(' ')}
-                        onClick={() => setActiveId(item.id)}
+                        onClick={() => selectObject(item)}
                         key={`${item.id}-${outlineIndex}`}
                       />
                     ))}
@@ -723,7 +844,7 @@ function DecisionPage() {
                   className={`decision-hotspot is-${decision} ${activeId === item.id ? 'is-active' : ''}`}
                   style={{ left: `${box.xMax}%`, top: `${box.yMin}%` }}
                   type="button"
-                  onClick={() => setActiveId(item.id)}
+                  onClick={() => selectObject(item)}
                   aria-label={`เลือก ${item.name} (${decision})`}
                   key={item.id}
                 >
@@ -748,7 +869,7 @@ function DecisionPage() {
           <aside className={`decision-panel is-${activeDecision}`}>
             <div className="decision-object-title">
               <span>{activeObject.category}</span>
-              <small>รายการ {visibleObjects.findIndex((item) => item.id === activeObject.id) + 1} / {visibleObjects.length}</small>
+              <small>รายการ {objects.findIndex((item) => item.id === activeObject.id) + 1} / {objects.length}{roomDesigns.length > 1 ? ` · เห็นใน ${anglesOf(activeObject).length ? `มุม ${anglesOf(activeObject).map((roomId) => roomIds.indexOf(roomId) + 1).join(', ')}` : 'ไม่มีมุมใด'}` : ''}</small>
               <h2>{activeObject.name}</h2>
               {shownProduct ? (
                 <p className="decision-real-price">
@@ -776,7 +897,7 @@ function DecisionPage() {
               )}
             </div>
 
-            <div className="decision-score-summary"><div><strong>{aiSuggestion ? activeObject.score : '–'}</strong><span>/ 100</span></div><p>{aiSuggestion ? activeObject.reason : isScoring ? 'กำลังวิเคราะห์...' : 'ยังไม่มีคะแนนจาก AI ตอนนี้ คุณตัดสินใจเองได้เลย'}</p>{detectError || aiError ? <small className="decision-ai-error">{detectError || aiError}</small> : null}</div>
+            <div className="decision-score-summary"><div><strong>{aiSuggestion ? activeObject.score : '–'}</strong><span>/ 100</span></div><p>{aiSuggestion ? activeObject.reason : isScoring ? 'กำลังวิเคราะห์...' : 'ยังไม่มีคะแนนจาก AI ตอนนี้ คุณตัดสินใจเองได้เลย'}</p>{canRequestScores && !aiSuggestion && !isScoring ? <button className="decision-score-request" type="button" onClick={requestScores}>ขอคะแนนจาก AI (ใช้เครดิต 1 ครั้ง)</button> : null}{detectError || aiError ? <small className="decision-ai-error">{detectError || aiError}</small> : null}</div>
 
             {aiSuggestion ? <div className="decision-score-list">
               {SCORE_LABELS.map((label, index) => (
@@ -803,7 +924,7 @@ function DecisionPage() {
                 <label><span>งบสูงสุดสำหรับชิ้นนี้ · ใช้ได้ไม่เกิน ฿{new Intl.NumberFormat('th-TH').format(maxReplacementBudget)}</span><span className="decision-replace-budget"><b>฿</b><input type="number" min="100" max={maxReplacementBudget} step="100" value={activeReplacementBrief.budget} onChange={(event) => updateReplacementBrief({ budget: event.target.value === '' ? '' : Number(event.target.value) })} onBlur={() => updateReplacementBrief({ budget: Math.min(maxReplacementBudget, Math.max(100, Number(activeReplacementBrief.budget) || 100)) })} /></span></label>
                 <label><span>อยากได้แบบไหน</span><textarea rows="2" value={activeReplacementBrief.note} onChange={(event) => updateReplacementBrief({ note: event.target.value })} placeholder="เช่น ขนาดเล็กลง สีไม้สว่าง มีพื้นที่เก็บของ" /></label>
                 <p>ระบบจะใช้โจทย์เดียวกันทั้งสร้างภาพเฉพาะชิ้นนี้และค้นหาสินค้าจริงในขั้นถัดไป</p>
-                <button className="decision-regenerate-button" type="button" disabled={isRegenerating} onClick={regenerateSelection}>{isRegenerating ? 'กำลังสร้าง...' : '↻ สร้างใหม่เฉพาะชิ้นที่เลือก'}</button>
+                <button className="decision-regenerate-button" type="button" disabled={isRegenerating} onClick={regenerateSelection}>{isRegenerating ? 'กำลังสร้าง...' : `↻ สร้างใหม่เฉพาะชิ้นที่เลือก${editCost}`}</button>
                 {regenerateError ? <small className="decision-regenerate-error" role="alert">{regenerateError}</small> : null}
               </section>
             ) : activeDecision === 'remove' ? (
@@ -811,7 +932,7 @@ function DecisionPage() {
                 <div><span>REMOVE CONFIRMED</span><strong>คืนพื้นที่ให้ห้องมากขึ้น</strong></div>
                 <p>รายการนี้จะไม่ถูกส่งไปจับคู่สินค้า และคืนงบประมาณประมาณ <b>฿{new Intl.NumberFormat('th-TH').format(activeObject.price)}</b></p>
                 {activeObject.removedFromImage ? <p className="decision-removed-note">AI ลบชิ้นนี้ออกจากภาพแล้ว ถ้าอยากให้กลับมา ให้กด “เลิกทำ” เหนือภาพ</p> : (
-                  <button className="decision-regenerate-button is-remove" type="button" disabled={isRegenerating} onClick={regenerateSelection}>{isRegenerating ? 'กำลังลบ...' : '− ลบเฉพาะชิ้นนี้ออกจากภาพ'}</button>
+                  <button className="decision-regenerate-button is-remove" type="button" disabled={isRegenerating} onClick={regenerateSelection}>{isRegenerating ? 'กำลังลบ...' : `− ลบเฉพาะชิ้นนี้ออกจากภาพ${editCost}`}</button>
                 )}
                 {regenerateError ? <small className="decision-regenerate-error" role="alert">{regenerateError}</small> : null}
               </section>

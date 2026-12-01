@@ -108,9 +108,21 @@ create policy "Owners delete room images"
     )
   );
 
-create policy "Anyone can view room images"
-  on storage.objects for select
-  using (bucket_id = 'room-images');
+-- Listing files is limited to the owner. Images still load for everyone who
+-- has the link: public-bucket URLs are served without this policy.
+drop policy if exists "Owners list room images" on storage.objects;
+create policy "Owners list room images"
+  on storage.objects for select to authenticated
+  using (
+    bucket_id = 'room-images'
+    and exists (
+      select 1 from public.projects p
+      where p.owner_id = auth.uid()
+        and p.id::text = case when (storage.foldername(objects.name))[1] = 'generated'
+                              then (storage.foldername(objects.name))[2]
+                              else (storage.foldername(objects.name))[1] end
+    )
+  );
 
 -- Keep obviously invalid values out of the table (the app enforces the same limits).
 alter table public.projects drop constraint if exists projects_budget_range;
@@ -147,15 +159,18 @@ create policy "Users manage their own checkpoints"
 alter table public.products add column if not exists affiliate_url text;
 alter table public.products add column if not exists price_checked_at timestamptz;
 
--- AI usage limits (used by the `api` Edge Function): counts paid AI calls per user.
+-- AI usage limits (used by the `api` Edge Function): counts paid AI calls per
+-- user, plus one ceiling for everyone together so mass sign-ups cannot run up the bill.
 create table if not exists public.ai_usage (
   user_id uuid not null references auth.users(id) on delete cascade,
   used_at timestamptz not null default now()
 );
 create index if not exists ai_usage_user_time_idx on public.ai_usage (user_id, used_at desc);
+create index if not exists ai_usage_time_idx on public.ai_usage (used_at desc);
 alter table public.ai_usage enable row level security;  -- no policies: only the function below touches it
 
-create or replace function public.consume_ai_quota(p_per_minute int, p_per_day int)
+drop function if exists public.consume_ai_quota(int, int);
+create or replace function public.consume_ai_quota(p_per_minute int, p_per_day int, p_global_per_day int default 600)
 returns text
 language plpgsql
 security definer
@@ -165,9 +180,12 @@ declare
   uid uuid := auth.uid();
   day_count int;
   minute_count int;
+  global_count int;
 begin
   if uid is null then return 'unauthenticated'; end if;
-  delete from public.ai_usage where user_id = uid and used_at < now() - interval '1 day';
+  delete from public.ai_usage where used_at < now() - interval '1 day';
+  select count(*) into global_count from public.ai_usage;
+  if global_count >= p_global_per_day then return 'global'; end if;
   select count(*) into day_count from public.ai_usage where user_id = uid;
   if day_count >= p_per_day then return 'day'; end if;
   select count(*) into minute_count from public.ai_usage where user_id = uid and used_at > now() - interval '1 minute';
@@ -177,5 +195,5 @@ begin
 end;
 $$;
 
-revoke all on function public.consume_ai_quota(int, int) from public, anon;
-grant execute on function public.consume_ai_quota(int, int) to authenticated;
+revoke all on function public.consume_ai_quota(int, int, int) from public, anon;
+grant execute on function public.consume_ai_quota(int, int, int) to authenticated;

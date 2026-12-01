@@ -162,8 +162,8 @@ function RegisterPage() {
           <label className="auth-checkbox">
             <input type="checkbox" name="terms" required />
             <span>
-              ฉันยอมรับ <a className="auth-inline-link" href="#terms">ข้อกำหนดการใช้งาน</a> และ{' '}
-              <a className="auth-inline-link" href="#privacy">นโยบายความเป็นส่วนตัว</a>
+              ฉันยอมรับ <a className="auth-inline-link" href="/terms" target="_blank" rel="noreferrer">ข้อกำหนดการใช้งาน</a> และ{' '}
+              <a className="auth-inline-link" href="/privacy" target="_blank" rel="noreferrer">นโยบายความเป็นส่วนตัว</a>
             </span>
           </label>
         </div>
