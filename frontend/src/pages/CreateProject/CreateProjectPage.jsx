@@ -323,6 +323,17 @@ function CreateProjectPage() {
     ? Boolean(projectName.trim() && hasRoomImage && hasValidSize)
     : numericBudget >= 100
 
+  // Tell the user why the continue button is disabled instead of leaving them to guess.
+  const missingItems = activeStep === 0
+    ? [
+        !projectName.trim() && 'ชื่อโปรเจกต์',
+        !hasRoomImage && 'ภาพห้องอย่างน้อย 1 ภาพ',
+        !dimensions.width && 'ความกว้างห้อง',
+        !dimensions.length && 'ความยาวห้อง',
+        hasDimensionError && 'ขนาดห้องที่ถูกต้อง (หน่วยเป็นเมตร)',
+      ].filter(Boolean)
+    : []
+
   function continueFlow() {
     if (!canContinue) return
     setActiveStep((current) => Math.min(current + 1, CREATE_STEPS.length - 1))
@@ -433,7 +444,7 @@ function CreateProjectPage() {
                 ) : totalImages ? (
                   <div className="project-upload-summary">
                     <span className="project-upload-icon"><Icon name="upload" size={25} /></span>
-                    <div><strong>เพิ่มภาพมุมอื่นของห้องนี้</strong><small>ขณะนี้มี {totalImages}/{MAX_ROOM_IMAGES} มุม</small></div>
+                    <div><strong>เพิ่มมุมอื่นของห้องนี้ได้ (ไม่บังคับ)</strong><small>มี {totalImages} ภาพ · เพิ่มได้อีกสูงสุด {MAX_ROOM_IMAGES - totalImages} ภาพ</small></div>
                     <span className="project-upload-cta">เพิ่มภาพ</span>
                   </div>
                 ) : (
@@ -608,7 +619,7 @@ function CreateProjectPage() {
             </section>
 
             <footer className="project-form-footer">
-              <div><strong>{saveError || `ขั้นตอน ${activeStep + 1} จาก ${CREATE_STEPS.length}`}</strong><span>{saveError ? 'ไฟล์เดิมยังอยู่ในหน้านี้' : CREATE_STEPS[activeStep].detail}</span></div>
+              <div><strong>{saveError || `ขั้นตอน ${activeStep + 1} จาก ${CREATE_STEPS.length}`}</strong><span aria-live="polite">{saveError ? 'ไฟล์เดิมยังอยู่ในหน้านี้' : missingItems.length ? `ยังขาด: ${missingItems.join(' · ')}` : CREATE_STEPS[activeStep].detail}</span></div>
               <div className="project-footer-actions">
                 {activeStep > 0 ? <button className="project-back-button" type="button" onClick={() => setActiveStep((current) => current - 1)}>ย้อนกลับ</button> : null}
                 {activeStep < CREATE_STEPS.length - 1 ? <button className="project-next-button" type="button" onClick={continueFlow} disabled={!canContinue}>ไปต่อ <Icon name="arrow" size={18} /></button> : <button className="project-next-button" type="submit" disabled={!hasRoomImage || !projectName.trim() || !hasValidSize || numericBudget < MIN_BUDGET || isSaving}>{isSaving ? 'กำลังบันทึกภาพ...' : existingProject ? 'บันทึกการแก้ไข' : 'สร้างโปรเจกต์และไปต่อ'} {!isSaving ? <Icon name="arrow" size={18} /> : null}</button>}

@@ -36,7 +36,9 @@ function choicesSnapshot(decisionMap, briefs) {
   return stableJson([decisionMap, replaceBriefs])
 }
 
-function priceOfObject(item, livePrices) {
+function priceOfObject(item, livePrices, selections) {
+  const chosen = selections?.[item.id]
+  if (chosen?.productId && !chosen.skipped) return livePrices[chosen.productId]?.price ?? chosen.price ?? item.price
   const productId = item.shownProductId ?? item.realProduct?.productId
   if (!productId) return item.price
   return livePrices[productId]?.price ?? (item.shownProductId ? REAL_PRODUCT_CATALOG.find((product) => product.id === productId)?.price : null) ?? item.price
@@ -56,7 +58,7 @@ const CATEGORY_ALIASES = {
   table: 'coffee-table', 'coffee-table': 'coffee-table', coffeetable: 'coffee-table',
   chair: 'chair', armchair: 'chair', 'accent-chair': 'chair', 'dining-chair': 'chair',
   rug: 'rug', carpet: 'rug',
-  television: 'television', tv: 'television',
+  television: 'television', tv: 'television', 'tv-stand': 'television', 'tv-bench': 'television', 'tv-cabinet': 'television', 'tv-unit': 'television', 'media-console': 'television',
   lamp: 'lamp', lighting: 'lamp', 'floor-lamp': 'lamp', 'table-lamp': 'lamp',
   curtain: 'curtain', curtains: 'curtain', drape: 'curtain', drapes: 'curtain',
   plant: 'plant', plants: 'plant', decoration: 'plant', 'decor': 'plant',
@@ -149,6 +151,34 @@ function suggestPayload(project, items) {
 // decided; reopening a finished project must not spend AI credit by itself.
 const AUTO_SCORE_STAGES = new Set(['room-input', 'ai-generate', 'result', 'object-decision'])
 
+// The overall score is the sum of the five criteria (the model sometimes
+// returns only the first one as "score").
+function withTotalScore(item) {
+  if (!Array.isArray(item.scores) || item.scores.length !== SCORE_MAX.length) return item
+  const scores = item.scores.map((value, index) => Math.min(SCORE_MAX[index], Math.max(0, Math.round(Number(value) || 0))))
+  return { ...item, scores, score: scores.reduce((sum, value) => sum + value, 0) }
+}
+
+// The AI is asked to drop pieces only when the room is over budget, but it
+// sometimes marks pieces Remove "for the budget" while everything fits. Those
+// go back to Keep (best score first) as long as the total stays within budget.
+function fitSuggestionsToBudget(list, items, priceOf, budget) {
+  const scored = list.map(withTotalScore)
+  if (!(budget > 0)) return scored
+  const byId = Object.fromEntries(items.map((item) => [item.id, item]))
+  const price = (suggestion) => (byId[suggestion.id] ? priceOf(byId[suggestion.id]) || 0 : 0)
+  let total = scored.filter((item) => item.decision !== 'remove').reduce((sum, item) => sum + price(item), 0)
+  const restored = new Set()
+  for (const item of scored.filter((entry) => entry.decision === 'remove' && byId[entry.id]).sort((a, b) => b.score - a.score)) {
+    if (total + price(item) > budget) continue
+    total += price(item)
+    restored.add(item.id)
+  }
+  return scored.map((item) => restored.has(item.id)
+    ? { ...item, decision: 'keep', reason: `ยังอยู่ในงบ จึงเก็บไว้ก่อน · คะแนน ${item.score}/100 ถ้าไม่ต้องการจะนำออกเองก็ได้` }
+    : item)
+}
+
 function getSuggestedDecisions(items) {
   return Object.fromEntries(items.map((item) => [
     item.id,
@@ -195,6 +225,7 @@ function DecisionPage() {
   const [regenerateError, setRegenerateError] = useState('')
   const [isScoring, setIsScoring] = useState(false)
   const [canRequestScores, setCanRequestScores] = useState(false)
+  const [scoresStale, setScoresStale] = useState(false)
   const [regenerateProgress, setRegenerateProgress] = useState(null)
   const [isSyncing, setIsSyncing] = useState(false)
   const [livePrices, setLivePrices] = useState({})
@@ -222,12 +253,14 @@ function DecisionPage() {
   }, [rawDecisions, objects])
   // The real product tied to an object (the one it was generated from, or the
   // one put into the picture later): its live store price beats the saved one.
-  const priceOf = (item) => priceOfObject(item, livePrices)
+  const selections = project?.productSelections
+  const priceOf = (item) => priceOfObject(item, livePrices, selections)
   const total = useMemo(() => objects.reduce((sum, item) => {
     if (decisions[item.id] === 'remove') return sum
-    if (decisions[item.id] === 'replace') return sum + (Number(replacementBriefs[item.id]?.budget) || priceOfObject(item, livePrices))
-    return sum + priceOfObject(item, livePrices)
-  }, 0), [objects, decisions, replacementBriefs, livePrices])
+    const chosen = selections?.[item.id]
+    if (decisions[item.id] === 'replace' && !(chosen?.productId && !chosen.skipped)) return sum + (Number(replacementBriefs[item.id]?.budget) || priceOfObject(item, livePrices, selections))
+    return sum + priceOfObject(item, livePrices, selections)
+  }, 0), [objects, decisions, replacementBriefs, livePrices, selections])
 
   useEffect(() => {
     latestRef.current = { project, decisions, replacementBriefs, objects, roomDesigns, total }
@@ -279,7 +312,7 @@ function DecisionPage() {
     return () => clearTimeout(autoSaveTimer.current)
   }, [decisions, replacementBriefs])
 
-  const liveProductIds = [...new Set(objects.flatMap((item) => [item.realProduct?.productId, item.shownProductId]).filter(Boolean))].join(',')
+  const liveProductIds = [...new Set(objects.flatMap((item) => [item.realProduct?.productId, item.shownProductId, project?.productSelections?.[item.id]?.productId]).filter(Boolean))].join(',')
   useEffect(() => {
     const products = liveProductIds.split(',').filter(Boolean).map((productId) => REAL_PRODUCT_CATALOG.find((product) => product.id === productId)).filter(Boolean)
     if (!products.length) return
@@ -383,8 +416,9 @@ function DecisionPage() {
       // feeds the scoring has changed.
       const scoreKey = scoreKeyFor(loaded, activeObjects)
       const applySuggestions = (list) => {
-        setAiSuggestions(Object.fromEntries(list.map((item) => [item.id, item])))
-        if (!hasSavedDecisions) setDecisions(getSuggestedDecisions(list))
+        const fitted = fitSuggestionsToBudget(list, activeObjects, (item) => priceOfObject(item, {}, loaded.productSelections), Number(loaded.budget) || 0)
+        setAiSuggestions(Object.fromEntries(fitted.map((item) => [item.id, item])))
+        if (!hasSavedDecisions) setDecisions(getSuggestedDecisions(fitted))
       }
       const writeCache = async (aiScores) => {
         try {
@@ -403,6 +437,18 @@ function DecisionPage() {
         applySuggestions(loaded.aiScores.objects)
         setIsScoring(false)
         if (freshDetection) await writeCache(null)
+        return
+      }
+
+      const cachedIds = (loaded.aiScores?.objects ?? []).map((item) => item.id).sort().join(',')
+      const sameObjects = cachedIds && cachedIds === activeObjects.map((item) => item.id).sort().join(',')
+      if (!freshDetection && sameObjects) {
+        // Same pieces, only inputs such as prices changed: show the earlier
+        // scores instead of paying for new ones; the user can refresh them.
+        applySuggestions(loaded.aiScores.objects)
+        setScoresStale(true)
+        setIsScoring(false)
+        setCanRequestScores(true)
         return
       }
 
@@ -508,8 +554,10 @@ function DecisionPage() {
     setAiError('')
     try {
       const result = await api.post(`/projects/${project.id}/decisions/suggest`, suggestPayload(project, objects))
-      setAiSuggestions(Object.fromEntries(result.objects.map((item) => [item.id, item])))
+      const fitted = fitSuggestionsToBudget(result.objects, objects, priceOf, Number(project.budget) || 0)
+      setAiSuggestions(Object.fromEntries(fitted.map((item) => [item.id, item])))
       setCanRequestScores(false)
+      setScoresStale(false)
       const current = await getProject(project.id)
       const updated = await updateProject(project.id, {
         decisions: withWorkflowData(current?.decisions ?? {}, { aiScores: { key: scoreKeyFor(project, objects), objects: result.objects } }),
@@ -624,6 +672,7 @@ function DecisionPage() {
         if (item.id !== entry.objectId) return item
         let next = item
         if (entry.action === 'remove') next = { ...next, removedFromImage: direction === 'redo' }
+        if (entry.action === 'replace' && !entry.appliedProductId) next = { ...next, pictureReplaced: direction === 'redo' }
         if (entry.appliedProductId !== undefined) next = { ...next, shownProductId: direction === 'redo' ? entry.appliedProductId : (entry.previousShownProductId ?? undefined) }
         return next
       })
@@ -686,8 +735,10 @@ function DecisionPage() {
         const nextDesigns = complete ? markInStep(roomDesigns, working, targets.map((room) => room.sourceImageId)) : working
         const nextSelections = { ...(project.productSelections ?? {}) }
         delete nextSelections[activeObject.id]
-        const nextObjects = activeDecision === 'remove' && complete
-          ? objects.map((item) => item.id === activeObject.id ? { ...item, removedFromImage: true } : item)
+        const nextObjects = complete
+          ? objects.map((item) => item.id !== activeObject.id ? item
+            : activeDecision === 'remove' ? { ...item, removedFromImage: true }
+            : { ...item, pictureReplaced: true, shownProductId: undefined })
           : objects
         await saveDesigns(nextDesigns, decisions, { productSelections: nextSelections }, nextObjects)
       }
@@ -897,7 +948,7 @@ function DecisionPage() {
               )}
             </div>
 
-            <div className="decision-score-summary"><div><strong>{aiSuggestion ? activeObject.score : '–'}</strong><span>/ 100</span></div><p>{aiSuggestion ? activeObject.reason : isScoring ? 'กำลังวิเคราะห์...' : 'ยังไม่มีคะแนนจาก AI ตอนนี้ คุณตัดสินใจเองได้เลย'}</p>{canRequestScores && !aiSuggestion && !isScoring ? <button className="decision-score-request" type="button" onClick={requestScores}>ขอคะแนนจาก AI (ใช้เครดิต 1 ครั้ง)</button> : null}{detectError || aiError ? <small className="decision-ai-error">{detectError || aiError}</small> : null}</div>
+            <div className="decision-score-summary"><div><strong>{aiSuggestion ? activeObject.score : '–'}</strong><span>/ 100</span></div><p>{aiSuggestion ? activeObject.reason : isScoring ? 'กำลังวิเคราะห์...' : 'ยังไม่มีคะแนนจาก AI ตอนนี้ คุณตัดสินใจเองได้เลย'}</p>{canRequestScores && !isScoring && (!aiSuggestion || scoresStale) ? <>{scoresStale ? <small className="decision-score-stale">คะแนนนี้คิดจากราคาเดิม ราคาสินค้าเปลี่ยนไปแล้ว</small> : null}<button className="decision-score-request" type="button" onClick={requestScores}>{scoresStale ? 'คิดคะแนนใหม่' : 'ขอคะแนนจาก AI'} (ใช้เครดิต 1 ครั้ง)</button></> : null}{detectError || aiError ? <small className="decision-ai-error">{detectError || aiError}</small> : null}</div>
 
             {aiSuggestion ? <div className="decision-score-list">
               {SCORE_LABELS.map((label, index) => (

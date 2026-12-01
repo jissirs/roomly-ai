@@ -241,7 +241,7 @@ function GeneratePage() {
           </div>
         </footer>
 
-        <p className="generate-demo-note">ภาพหลังออกแบบสร้างโดย AI (gpt-image-1) จากภาพห้องจริงที่อัปโหลด</p>
+        <p className="generate-demo-note">ภาพหลังออกแบบสร้างโดย AI (gpt-image-1.5) จากภาพห้องจริงที่อัปโหลด</p>
       </main>
     </div>
   )

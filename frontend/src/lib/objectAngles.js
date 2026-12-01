@@ -48,3 +48,23 @@ export function fromDetection(item, roomIds) {
   const firstRoom = Object.keys(appearances)[0]
   return { ...withoutGeometry(item), ...appearances[firstRoom], roomId: firstRoom, appearances }
 }
+
+/**
+ * The catalog product the AI picture currently shows for this object, or null
+ * when the picture shows something else (the piece was removed, or redrawn
+ * from a Replace brief rather than from a real product).
+ * The latest edit of this object in the picture history decides; undo moves
+ * entries out of `history`, so this follows undo / redo too.
+ */
+export function pictureProductOf(item, designs) {
+  if (!item) return null
+  for (const room of designs ?? []) {
+    const last = [...(room.history ?? [])].reverse().find((entry) => entry.objectId === item.id)
+    if (!last) continue
+    if (last.appliedProductId) return last.appliedProductId
+    return null
+  }
+  if (item.shownProductId) return item.shownProductId
+  if (item.removedFromImage || item.pictureReplaced) return null
+  return item.realProduct?.productId ?? null
+}

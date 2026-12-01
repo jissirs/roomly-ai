@@ -4,7 +4,7 @@ import { CATALOG_VERIFIED_AT, REAL_PRODUCT_CATALOG } from '../../data/realProduc
 import { getObjectDecisions, getProject, updateProject, withWorkflowData } from '../../lib/projects'
 import { api } from '../../lib/api'
 import { getObjectOutlines } from '../../lib/objectOutlines'
-import { inRoom } from '../../lib/objectAngles'
+import { inRoom, pictureProductOf } from '../../lib/objectAngles'
 import { fitsRoom } from '../../lib/productPlan'
 import { fetchLivePrices, formatCheckedTime } from '../../lib/livePrices'
 import { supabase } from '../../lib/supabase'
@@ -357,7 +357,7 @@ function ProductsPage() {
   // Every angle where the selected object can be seen; the product is put into all of them.
   const pictureDesigns = activeObject ? designs.filter((room) => room.generatedImageUrl && inRoom(activeObject, room.sourceImageId, primaryRoomId)) : []
   const selectedProduct = products.find((product) => product.id === selections[activeObject?.id])
-  const pictureProductId = activeObject?.shownProductId ?? activeObject?.realProduct?.productId ?? null
+  const pictureProductId = pictureProductOf(activeObject, designs)
   const pictureMatches = Boolean(selectedProduct) && pictureProductId === selectedProduct.id
 
   // Same rule as the Decision page: other angles were made to match the primary picture.
